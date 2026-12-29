@@ -228,6 +228,90 @@ fn explicit_aumid_from_info(buf: &[u8], written: u32) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
+/// `NtQueryInformationProcess(ProcessCommandLineInformation = 60)`: the command line a process was started with.
+/// `None` when the process cannot be opened or queried (or on a Windows version that does not know the class).
+pub fn process_command_line(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+    const MAX_BYTES: usize = 65536;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut cap = 1024usize;
+        let result = (|| {
+            for _ in 0..2 {
+                // `u64` keeps the buffer 8-byte aligned for `UNICODE_STRING` on x86_64 and ARM64.
+                let mut storage = vec![0u64; cap.div_ceil(8)];
+                let buf_bytes = storage.len() * 8;
+                let mut written = 0u32;
+                let status = NtQueryInformationProcess(
+                    h,
+                    PROCESS_COMMAND_LINE_INFORMATION,
+                    storage.as_mut_ptr() as *mut _,
+                    buf_bytes as u32,
+                    &mut written,
+                );
+                if status >= 0 {
+                    let slice = std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), buf_bytes);
+                    return unicode_string_from_info(slice, written);
+                }
+                let need = written as usize;
+                if matches!(status, STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW)
+                    && need > buf_bytes
+                    && need <= MAX_BYTES
+                {
+                    cap = need;
+                    continue;
+                }
+                return None;
+            }
+            None
+        })();
+        let _ = CloseHandle(h);
+        result
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UnicodeString {
+    length: u16,
+    max_length: u16,
+    buffer: *const u16,
+}
+
+/// Reads the string out of a `ProcessCommandLineInformation` buffer after checking that its pointer stays inside the buffer.
+fn unicode_string_from_info(buf: &[u8], written: u32) -> Option<String> {
+    let written = written as usize;
+    let hdr = std::mem::size_of::<UnicodeString>();
+    if written < hdr || written > buf.len() {
+        return None;
+    }
+    // SAFETY: `buf` has at least `hdr` bytes and we read unaligned into a `Copy` struct.
+    let us = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<UnicodeString>()) };
+    let byte_len = us.length as usize;
+    if byte_len == 0 {
+        return Some(String::new());
+    }
+    if byte_len % 2 != 0 {
+        return None;
+    }
+    let start = buf.as_ptr() as usize;
+    let end = start.checked_add(written)?;
+    let ptr = us.buffer as usize;
+    let str_end = ptr.checked_add(byte_len)?;
+    if ptr < start + hdr || str_end > end {
+        return None;
+    }
+    let offset = ptr - start;
+    let units: Vec<u16> = buf[offset..offset + byte_len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(String::from_utf16_lossy(&units).trim_end_matches('\0').to_string())
+}
+
 /// The AppUserModelID of the package a process runs in (`None` for a program that is not packaged, or that cannot be asked).
 fn packaged_aumid(pid: u32) -> Option<String> {
     unsafe {
@@ -632,5 +716,29 @@ mod tests {
         // this test's own process is not packaged and sets no explicit id
         assert_eq!(process_aumid(std::process::id()), None);
         assert_eq!(process_aumid(0), None);
+    }
+
+    #[test]
+    fn command_line_buffer_parsing_checks_bounds_and_reads_utf16() {
+        let hdr = std::mem::size_of::<UnicodeString>();
+        let text: Vec<u16> = "\"C:\\acad.exe\" /product ADVS".encode_utf16().collect();
+        let byte_len = text.len() * 2;
+        let mut storage = vec![0u64; (hdr + byte_len + 2).div_ceil(8)];
+        let base = storage.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let ptr = base.add(hdr).cast::<u16>();
+            std::ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len());
+            let us = UnicodeString { length: byte_len as u16, max_length: (byte_len + 2) as u16, buffer: ptr };
+            std::ptr::write_unaligned(base.cast::<UnicodeString>(), us);
+            let slice = std::slice::from_raw_parts(base, storage.len() * 8);
+            assert_eq!(unicode_string_from_info(slice, (hdr + byte_len + 2) as u32).as_deref(), Some("\"C:\\acad.exe\" /product ADVS"));
+            assert_eq!(unicode_string_from_info(slice, (hdr + byte_len - 2) as u32), None, "pointer past written length is rejected");
+            let bad = UnicodeString { length: 4, max_length: 4, buffer: base.cast::<u16>() };
+            std::ptr::write_unaligned(base.cast::<UnicodeString>(), bad);
+            let slice = std::slice::from_raw_parts(base, storage.len() * 8);
+            assert_eq!(unicode_string_from_info(slice, (hdr + byte_len) as u32), None, "pointer inside header is rejected");
+        }
+        assert_eq!(process_command_line(0), None);
+        assert!(process_command_line(std::process::id()).is_some_and(|c| !c.is_empty()));
     }
 }

@@ -433,7 +433,19 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize, has_icon: im
 /// that are not pinned in the order of `groups` (the order the windows first appeared in), then a separator, then the Recycle Bin
 /// and the Downloads folder. A group is taken by the first pin that matches it and by no other.
 pub fn merge(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: isize) -> Vec<DockItem> {
-    let mut items = merge_with(pins, groups, foreground, super::iconload::has_own_icon_cached, &apps_folder_knows);
+    let mut items = merge_with_args(
+        pins,
+        groups,
+        foreground,
+        super::iconload::has_own_icon_cached,
+        &apps_folder_knows,
+        link_args_cached,
+        |t| {
+            process_cmdline_cached(t.pid, t.exe.as_deref())
+                .map(|c| cmdline_after_program(&c).to_string())
+                .or_else(|| t.relaunch.as_ref().map(|r| r.args.clone()))
+        },
+    );
     use_site_shortcuts(&mut items, super::linkicon::shortcut_by_id);
     use_start_menu_icons(&mut items, super::linkicon::start_menu_icon);
     apply_own_app_icon(&mut items, super::linkicon::own_app_icon_override());
@@ -521,14 +533,254 @@ fn apps_folder_knows(id: &str) -> bool {
     last
 }
 
-fn merge_with(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: isize, has_icon: impl Fn(&Path) -> bool, knows_id: &dyn Fn(&str) -> bool) -> Vec<DockItem> {
-    let mut groups: Vec<Option<(String, Vec<Task>)>> = groups.into_iter().filter(|(_, t)| !t.is_empty()).map(Some).collect();
-    let mut items = Vec::new();
+/// Non-blocking cache for a shortcut's arguments, matching [`apps_folder_knows`] so the UI thread never waits on COM.
+fn link_args_cached(path: &Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static SEEN: Mutex<Option<HashMap<String, (Option<String>, Instant)>>> = Mutex::new(None);
+    const KEEP: Duration = Duration::from_secs(60);
+    let key = path.to_string_lossy().to_lowercase();
+    let Ok(mut m) = SEEN.lock() else { return None };
+    let m = m.get_or_insert_with(HashMap::new);
+    if let Some((args, at)) = m.get(&key) && at.elapsed() < KEEP {
+        return args.clone();
+    }
+    let last = m.get(&key).and_then(|(a, _)| a.clone());
+    if m.len() > 128 {
+        m.retain(|_, (_, at)| at.elapsed() < KEEP);
+    }
+    m.insert(key.clone(), (last.clone(), Instant::now()));
+    let owned = path.to_path_buf();
+    std::thread::spawn(move || {
+        let args = super::pins::read_link(&owned).map(|f| f.args);
+        if let Ok(mut m) = SEEN.lock() {
+            m.get_or_insert_with(HashMap::new).insert(key, (args, Instant::now()));
+        }
+    });
+    last
+}
+
+/// Non-blocking cache for a process's command line, keyed by `(pid, exe)` so a reused PID misses immediately.
+fn process_cmdline_cached(pid: u32, exe: Option<&Path>) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    if pid == 0 {
+        return None;
+    }
+    static SEEN: Mutex<Option<HashMap<(u32, String), (Option<String>, Instant)>>> = Mutex::new(None);
+    const KEEP: Duration = Duration::from_secs(30);
+    let key = (pid, exe.map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default());
+    let Ok(mut m) = SEEN.lock() else { return None };
+    let m = m.get_or_insert_with(HashMap::new);
+    if let Some((cmd, at)) = m.get(&key) && at.elapsed() < KEEP {
+        return cmd.clone();
+    }
+    let last = m.get(&key).and_then(|(c, _)| c.clone());
+    if m.len() > 128 {
+        m.retain(|_, (_, at)| at.elapsed() < KEEP);
+    }
+    m.insert(key.clone(), (last.clone(), Instant::now()));
+    std::thread::spawn(move || {
+        let cmd = super::identity::process_command_line(pid);
+        if let Ok(mut m) = SEEN.lock() {
+            m.get_or_insert_with(HashMap::new).insert(key, (cmd, Instant::now()));
+        }
+    });
+    last
+}
+
+/// Removes the leading executable path (quoted or unquoted) from a Windows command line.
+fn cmdline_after_program(cmdline: &str) -> &str {
+    let s = cmdline.trim_start();
+    if let Some(rest) = s.strip_prefix('"') {
+        match rest.find('"') {
+            Some(i) => rest[i + 1..].trim_start(),
+            None => "",
+        }
+    } else {
+        match s.find(char::is_whitespace) {
+            Some(i) => s[i..].trim_start(),
+            None => "",
+        }
+    }
+}
+
+/// Splits a Windows argument string into lower-case tokens, respecting double quotes.
+fn split_args(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut in_token = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                in_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if in_token {
+                    out.push(cur.to_lowercase());
+                    cur.clear();
+                    in_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        out.push(cur.to_lowercase());
+    }
+    out
+}
+
+/// Whether every token in a pin's arguments appears in the process's command-line arguments.
+/// Extra tokens on the process (such as a document opened on launch) still match.
+fn args_match_cmdline(pin_args: &[String], cmdline_args: &[String]) -> bool {
+    !pin_args.is_empty() && pin_args.iter().all(|a| cmdline_args.iter().any(|c| c == a))
+}
+
+/// Assigns running window groups to pins:
+/// 1. Exact AppUserModelID matches win first.
+/// 2. When several pins share an executable, match their shortcut/launch arguments against each window's command line (#7732).
+/// 3. Remaining pins fall back to `pin_matches`, skipping shared-exe pins whose non-empty arguments contradict a readable command line.
+fn assign_groups(
+    pins: &[PinnedApp],
+    groups: &[(String, Vec<Task>)],
+    read_args: impl Fn(&Path) -> Option<String>,
+    read_cmdline: impl Fn(&Task) -> Option<String>,
+) -> Vec<Option<usize>> {
+    use std::collections::{HashMap, HashSet};
+    let mut assigned = vec![None; pins.len()];
+    let mut taken = vec![false; groups.len()];
+
+    // Pass 1: exact AppUserModelID matches take priority over program-path fallbacks.
+    for (pi, pin) in pins.iter().enumerate() {
+        let Some(id) = &pin.aumid else { continue };
+        if let Some(gi) = groups.iter().enumerate().position(|(gi, (k, t))| !taken[gi] && !t.is_empty() && k == id) {
+            assigned[pi] = Some(gi);
+            taken[gi] = true;
+        }
+    }
+
+    let mut exe_counts: HashMap<&str, usize> = HashMap::new();
     for pin in pins {
-        let hit = groups.iter().position(|g| g.as_ref().is_some_and(|(k, t)| pin_matches(pin, k, t)));
-        let (key, windows, active, running_icon) = match hit {
-            Some(i) => {
-                let (k, t) = groups[i].take().unwrap_or_default();
+        if let Some(exe) = pin.exe.as_deref() {
+            *exe_counts.entry(exe).or_insert(0) += 1;
+        }
+    }
+    let shared_exes: HashSet<&str> = exe_counts.into_iter().filter(|(_, n)| *n > 1).map(|(e, _)| e).collect();
+
+    let mut pin_args: Vec<Option<Vec<String>>> = vec![None; pins.len()];
+    let mut group_cmds: Vec<Option<Vec<Vec<String>>>> = vec![None; groups.len()];
+
+    if !shared_exes.is_empty() {
+        for (pi, pin) in pins.iter().enumerate() {
+            if assigned[pi].is_some() || !pin.exe.as_deref().is_some_and(|e| shared_exes.contains(e)) {
+                continue;
+            }
+            pin_args[pi] = match &pin.launch {
+                Launch::Exe { args, .. } => Some(split_args(args)),
+                Launch::Link(path) => read_args(path).map(|a| split_args(&a)),
+                Launch::Packaged(_) => None,
+            };
+        }
+
+        // Only query command lines for unclaimed groups that could match a shared-exe pin.
+        for (gi, (k, t)) in groups.iter().enumerate() {
+            if taken[gi] || t.is_empty() {
+                continue;
+            }
+            let touches_shared = pins.iter().enumerate().any(|(pi, pin)| {
+                assigned[pi].is_none()
+                    && pin.exe.as_deref().is_some_and(|e| shared_exes.contains(e))
+                    && pin_matches(pin, k, t)
+            });
+            if !touches_shared {
+                continue;
+            }
+            let cmds: Vec<Vec<String>> = t.iter().filter_map(&read_cmdline).map(|c| split_args(&c)).collect();
+            if !cmds.is_empty() {
+                group_cmds[gi] = Some(cmds);
+            }
+        }
+
+        // Pass 2: match shared-exe groups by arguments, preferring the most specific pin (most argument tokens).
+        for (gi, (k, t)) in groups.iter().enumerate() {
+            if taken[gi] || t.is_empty() {
+                continue;
+            }
+            let Some(cmds) = group_cmds[gi].as_deref() else { continue };
+            let best = pins
+                .iter()
+                .enumerate()
+                .filter_map(|(pi, pin)| {
+                    if assigned[pi].is_some() || !pin.exe.as_deref().is_some_and(|e| shared_exes.contains(e)) {
+                        return None;
+                    }
+                    let args = pin_args[pi].as_deref()?;
+                    if !pin_matches(pin, k, t) || !cmds.iter().any(|c| args_match_cmdline(args, c)) {
+                        return None;
+                    }
+                    Some((pi, args.len()))
+                })
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+            if let Some((pi, _)) = best {
+                assigned[pi] = Some(gi);
+                taken[gi] = true;
+            }
+        }
+    }
+
+    // Pass 3: existing `pin_matches` fallback, skipping shared-exe pins whose non-empty args did not match a readable command line.
+    for (pi, pin) in pins.iter().enumerate() {
+        if assigned[pi].is_some() {
+            continue;
+        }
+        let is_shared = pin.exe.as_deref().is_some_and(|e| shared_exes.contains(e));
+        let has_args = pin_args[pi].as_deref().is_some_and(|a| !a.is_empty());
+        let hit = groups.iter().enumerate().position(|(gi, (k, t))| {
+            if taken[gi] || t.is_empty() || !pin_matches(pin, k, t) {
+                return false;
+            }
+            if is_shared && has_args && let Some(cmds) = group_cmds[gi].as_deref() {
+                let args = pin_args[pi].as_deref().unwrap_or(&[]);
+                return cmds.iter().any(|c| args_match_cmdline(args, c));
+            }
+            true
+        });
+        if let Some(gi) = hit {
+            assigned[pi] = Some(gi);
+            taken[gi] = true;
+        }
+    }
+
+    assigned
+}
+
+fn merge_with(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: isize, has_icon: impl Fn(&Path) -> bool, knows_id: &dyn Fn(&str) -> bool) -> Vec<DockItem> {
+    merge_with_args(pins, groups, foreground, has_icon, knows_id, |_| None, |_| None)
+}
+
+fn merge_with_args(
+    pins: &[PinnedApp],
+    groups: Vec<(String, Vec<Task>)>,
+    foreground: isize,
+    has_icon: impl Fn(&Path) -> bool,
+    knows_id: &dyn Fn(&str) -> bool,
+    read_args: impl Fn(&Path) -> Option<String>,
+    read_cmdline: impl Fn(&Task) -> Option<String>,
+) -> Vec<DockItem> {
+    let assigned = assign_groups(pins, &groups, read_args, read_cmdline);
+    let mut groups: Vec<Option<(String, Vec<Task>)>> = groups.into_iter().map(Some).collect();
+    let mut items = Vec::new();
+    for (pin, hit) in pins.iter().zip(assigned) {
+        let (key, windows, active, running_icon) = match hit.and_then(|i| groups.get_mut(i).and_then(Option::take)) {
+            Some((k, t)) => {
                 if t.is_empty() {
                     (k, Vec::new(), false, None)
                 } else {
@@ -556,7 +808,7 @@ fn merge_with(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: 
             windows,
         }));
     }
-    for (k, t) in groups.into_iter().flatten() {
+    for (k, t) in groups.into_iter().flatten().filter(|(_, t)| !t.is_empty()) {
         items.push(DockItem::App(running_app_with(&k, &t, foreground, &has_icon, knows_id)));
     }
     items.push(DockItem::Separator);
@@ -1436,5 +1688,87 @@ mod tests {
         assert_eq!(Place::TaskManager.open_argument(), "taskmgr");
         assert!(matches!(Place::RecycleBin.icon_source(), IconSource::Shell(_)));
         assert!(matches!(Place::TaskManager.icon_source(), IconSource::File(_)));
+    }
+
+    #[test]
+    fn two_pins_sharing_one_program_match_windows_by_arguments() {
+        const ACAD_EXE: &str = r"C:\Program Files\Autodesk\AutoCAD 2027\acad.exe";
+        let link_pin = |name: &str, lnk: &str| PinnedApp {
+            name: name.into(),
+            aumid: None,
+            exe: Some(ACAD_EXE.to_lowercase()),
+            launch: Launch::Link(PathBuf::from(lnk)),
+            icon: IconSource::File(PathBuf::from(ACAD_EXE)),
+        };
+        let autocad = link_pin("AutoCAD 2027", r"C:\Start\AutoCAD 2027.lnk");
+        let advance = link_pin("Advance Steel 2027", r"C:\Start\Advance Steel 2027.lnk");
+        let read_args = |p: &Path| {
+            let s = p.to_string_lossy();
+            if s.contains("AutoCAD") {
+                Some(r#"/product ACAD /language "en-US""#.into())
+            } else if s.contains("Advance Steel") {
+                Some(r#"/language "en-US" /product "ADVS" /p "<<ADVS>>""#.into())
+            } else {
+                None
+            }
+        };
+        let cmdline = |t: &Task| {
+            match t.hwnd {
+                1 => Some(cmdline_after_program(r#""C:\Program Files\Autodesk\AutoCAD 2027\acad.exe" /language "en-US" /product "ADVS" /p "<<ADVS>>""#).into()),
+                2 => Some(cmdline_after_program(r#""C:\Program Files\Autodesk\AutoCAD 2027\acad.exe" /product ACAD /language "en-US" "C:\Drawings\plan.dwg""#).into()),
+                3 => Some(cmdline_after_program(r#""C:\Program Files\Autodesk\AutoCAD 2027\acad.exe" /product MEP /language "en-US""#).into()),
+                _ => None,
+            }
+        };
+        let advs_win = task(1, ACAD_EXE, Some("Autodesk.AutoCAD.ADVS.26.0"));
+        let acad_win = task(2, ACAD_EXE, Some("Autodesk.AutoCAD.ACAD.26.0"));
+        let mep_win = task(3, ACAD_EXE, Some("Autodesk.AutoCAD.MEP.26.0"));
+        let merge_acad = |groups| merge_with_args(&[autocad.clone(), advance.clone()], groups, 0, |_| true, &|_| true, read_args, cmdline);
+
+        // Only Advance Steel running: its window lands on the Advance Steel pin, not AutoCAD's.
+        let items = merge_acad(vec![group(vec![advs_win.clone()])]);
+        let a = apps(&items);
+        assert!(a[0].windows.is_empty(), "AutoCAD pin should stay idle");
+        assert_eq!(a[1].windows, vec![1], "Advance Steel pin should take its own window");
+
+        // Both running (even with an extra document path and an empty group ahead of them): each pin keeps its own window.
+        let items = merge_acad(vec![("empty".into(), vec![]), group(vec![advs_win]), group(vec![acad_win])]);
+        let a = apps(&items);
+        assert_eq!(a[0].windows, vec![2], "AutoCAD pin should take its own window");
+        assert_eq!(a[1].windows, vec![1], "Advance Steel pin should take its own window");
+
+        // A third product with non-matching args stays unpinned instead of being taken by AutoCAD.
+        let items = merge_acad(vec![group(vec![mep_win])]);
+        let a = apps(&items);
+        assert_eq!(a.len(), 3);
+        assert!(a[0].windows.is_empty() && a[1].windows.is_empty());
+        assert_eq!(a[2].windows, vec![3]);
+        assert!(!a[2].pinned);
+    }
+
+    #[test]
+    fn shared_program_with_one_plain_and_one_flagged_pin_matches_each() {
+        const APP: &str = r"C:\Apps\tool.exe";
+        let plain = PinnedApp { name: "Tool".into(), aumid: None, exe: Some(APP.to_lowercase()), launch: Launch::Exe { path: PathBuf::from(APP), args: String::new() }, icon: IconSource::File(PathBuf::from(APP)) };
+        let work = PinnedApp { name: "Tool Work".into(), aumid: None, exe: Some(APP.to_lowercase()), launch: Launch::Exe { path: PathBuf::from(APP), args: "--profile=work".into() }, icon: IconSource::File(PathBuf::from(APP)) };
+        let cmdline = |t: &Task| match t.hwnd {
+            1 => Some(r#"--profile="Work""#.into()),
+            2 => Some(String::new()),
+            _ => None,
+        };
+        let work_win = task(1, APP, Some("Vendor.Tool.Work"));
+        let plain_win = task(2, APP, Some("Vendor.Tool"));
+        let items = merge_with_args(&[plain, work], vec![group(vec![work_win]), group(vec![plain_win])], 0, |_| true, &|_| true, |_| None, cmdline);
+        let a = apps(&items);
+        assert_eq!(a[0].windows, vec![2], "plain pin should take the no-arg window");
+        assert_eq!(a[1].windows, vec![1], "flagged pin should take the matching window");
+    }
+
+    #[test]
+    fn command_line_helpers_strip_program_and_split_quoted_tokens() {
+        assert_eq!(cmdline_after_program(r#""C:\Program Files\App\app.exe" /a "b c""#), r#"/a "b c""#);
+        assert_eq!(cmdline_after_program(r#"C:\app.exe /a"#), "/a");
+        assert_eq!(cmdline_after_program(r#""C:\app.exe""#), "");
+        assert_eq!(split_args(r#"/product ACAD /language "en-US" --p="A B""#), vec!["/product", "acad", "/language", "en-us", "--p=a b"]);
     }
 }
