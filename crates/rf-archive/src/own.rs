@@ -481,8 +481,7 @@ fn free_bytes(_: &Path) -> Option<u64> {
 /// `Err` with what is needed and what there is when the unpacked size is known to be more than the free space.
 fn room(need: u64, free: Option<u64>) -> Result<()> {
     let Some(free) = free.filter(|&f| need > f) else { return Ok(()) };
-    let gb = |n: u64| format!("{:.2} GB", n as f64 / (1u64 << 30) as f64);
-    Err(anyhow::anyhow!(crate::tr::tr("Yeterli yer yok: arşiv {need} olarak açılıyor, hedefte {free} boş yer var.").replace("{need}", &gb(need)).replace("{free}", &gb(free))))
+    Err(anyhow::Error::new(crate::NotEnoughSpace { need, free }))
 }
 
 #[cfg(test)]
@@ -558,7 +557,9 @@ mod room_tests {
         assert!(room(10, Some(9)).is_err());
         assert!(room(10, Some(10)).is_ok());
         assert!(room(10, None).is_ok(), "unknown free space: go ahead as before");
-        let e = room(9 << 30, Some(8 << 30)).unwrap_err().to_string();
+        let err = room(9 << 30, Some(8 << 30)).unwrap_err();
+        assert_eq!(err.downcast_ref::<crate::NotEnoughSpace>(), Some(&crate::NotEnoughSpace { need: 9 << 30, free: 8 << 30 }));
+        let e = err.to_string();
         assert!(e.contains("9.00 GB") && e.contains("8.00 GB"), "{e}");
     }
 }

@@ -120,6 +120,28 @@ impl std::fmt::Display for Cancelled {
 }
 impl std::error::Error for Cancelled {}
 
+/// Returned (inside `anyhow::Error`, detect with `downcast_ref::<NotEnoughSpace>()`) before writing
+/// anything when the destination drive does not have enough free space for the unpacked size (issue 6749).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotEnoughSpace {
+    pub need: u64,
+    pub free: u64,
+}
+
+impl std::fmt::Display for NotEnoughSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let gb = |n: u64| format!("{:.2} GB", n as f64 / (1u64 << 30) as f64);
+        write!(
+            f,
+            "{}",
+            crate::tr::tr("Yeterli yer yok: arşiv {need} olarak açılıyor, hedefte {free} boş yer var.")
+                .replace("{need}", &gb(self.need))
+                .replace("{free}", &gb(self.free))
+        )
+    }
+}
+impl std::error::Error for NotEnoughSpace {}
+
 /// Returned (inside `anyhow::Error`, detect with `downcast_ref::<PasswordError>()`) when an
 /// archive is encrypted and no password / a wrong password was supplied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

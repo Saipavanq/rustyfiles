@@ -1270,6 +1270,22 @@ pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tr
     transfer_through_engine(kind, sources, dest_dir, flags, tracker)
 }
 
+/// [`transfer_tracked`] without adding an undo record: used when moving extracted archive items out of a temporary staging folder that
+/// is deleted right after (issue 6749), so Undo does not point at a folder that no longer exists.
+pub fn transfer_tracked_no_undo(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    refuse_into_own_folder(sources, dest_dir)?;
+    crate::fastcopy::make_again(dest_dir);
+    let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
+    if kind == Transfer::Move && same_dir {
+        return Ok(true);
+    }
+    let mut flags = FOF_NOCONFIRMMKDIR.0 as u32 | FOF_SILENT.0 as u32;
+    if same_dir {
+        flags |= FOF_RENAMEONCOLLISION.0 as u32;
+    }
+    transfer_through_engine(kind, sources, dest_dir, flags, tracker)
+}
+
 /// `delete` with in-app progress. The app asks its own question before a permanent delete (Settings › "Confirm before deleting"),
 /// so Windows' "Are you sure?" is answered here: the user saw both, ours and then Windows' (issue 1498, after 1.1.6 had answered it
 /// only in the pass for items that need administrator rights).

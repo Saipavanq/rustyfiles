@@ -1302,13 +1302,20 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
         move |t| {
             let cancel = t.cancel.clone();
             let mut prog = archive_progress(&t);
-            let real = match crate::archive_view::extract_items_asking(&sources, &ask, &|| cancel.load(Ordering::Relaxed), &mut prog) {
-                Ok(r) => r,
+            let staged = match crate::archive_view::extract_items_into(&sources, &dest, &ask, &|| cancel.load(Ordering::Relaxed), &mut prog) {
+                Ok(s) => s,
                 Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
                 Err(e) => return Err(e),
             };
-            noted.note(Transfer::Copy, &real, &dest);
-            fileops::transfer_tracked(Transfer::Copy, &real, &dest, t.clone())
+            let (from_stage, already_on_disk): (Vec<_>, Vec<_>) = staged.paths.iter().cloned().partition(|p| staged.is_staged(p));
+            noted.note_made(&[dest.clone()]);
+            if !from_stage.is_empty() && !fileops::transfer_tracked_no_undo(Transfer::Move, &from_stage, &dest, t.clone())? {
+                return Ok(false);
+            }
+            if !already_on_disk.is_empty() {
+                return fileops::transfer_tracked(Transfer::Copy, &already_on_disk, &dest, t.clone());
+            }
+            Ok(true)
         },
         Some(on_done),
     );

@@ -2205,6 +2205,9 @@ pub mod fileops {
     pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         crate::ops::transfer(kind, sources, dest_dir, &tracker)
     }
+    pub fn transfer_tracked_no_undo(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+        transfer_tracked(kind, sources, dest_dir, tracker)
+    }
     pub fn delete(paths: &[PathBuf], permanent: bool) -> anyhow::Result<bool> {
         crate::ops::delete_tracked(paths, permanent, &quiet())
     }

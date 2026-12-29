@@ -1,4 +1,4 @@
-﻿//! File operations, clipboard, inline rename and the native context menu for a FolderView.
+//! File operations, clipboard, inline rename and the native context menu for a FolderView.
 //! Everything that can block runs on worker threads or the shell STA thread.
 
 #[cfg(target_os = "linux")]
@@ -127,6 +127,54 @@ fn cloud_paste() -> Option<(Vec<PathBuf>, Transfer)> {
         }
         Some((c.paths.clone(), c.kind))
     }
+    #[cfg(not(windows))]
+    { None }
+}
+
+// Archive members whose unpacked size did not fit on TEMP's drive during Ctrl+C (issue 6749).
+// Keyed by the clipboard sequence number so copying anything else clears it automatically,
+// and kept across pastes into normal folders where extraction runs straight onto the destination's drive.
+#[cfg(windows)]
+struct ArchiveClip {
+    sequence: u32,
+    paths: Vec<PathBuf>,
+}
+
+#[cfg(windows)]
+static ARCHIVE_CLIP: parking_lot::Mutex<Option<ArchiveClip>> = parking_lot::Mutex::new(None);
+
+#[cfg(windows)]
+fn current_archive_clip() -> parking_lot::MutexGuard<'static, Option<ArchiveClip>> {
+    let mut clip = ARCHIVE_CLIP.lock();
+    if clip.as_ref().is_some_and(|c| c.sequence != rf_win::clipboard::sequence()) {
+        *clip = None;
+    }
+    clip
+}
+
+pub(crate) fn set_archive_clip(sequence: u32, paths: Vec<PathBuf>) {
+    #[cfg(windows)]
+    {
+        if !paths.is_empty() && sequence == rf_win::clipboard::sequence() {
+            *ARCHIVE_CLIP.lock() = Some(ArchiveClip { sequence, paths });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (sequence, paths);
+    }
+}
+
+pub(crate) fn archive_clipboard() -> bool {
+    #[cfg(windows)]
+    { current_archive_clip().is_some() }
+    #[cfg(not(windows))]
+    { false }
+}
+
+pub(crate) fn archive_paste() -> Option<(Vec<PathBuf>, Transfer)> {
+    #[cfg(windows)]
+    { Some((current_archive_clip().as_ref()?.paths.clone(), Transfer::Copy)) }
     #[cfg(not(windows))]
     { None }
 }
@@ -1057,8 +1105,19 @@ impl FolderView {
         // GetClipboardData can block on a slow source app (delayed rendering).
         let (tx, rx) = oneshot::channel();
         let server = rf_win::ftp::is_remote(&dir);
+        let dest_for_clip = dir.clone();
         rf_win::sta::run_clipboard(move |owner| {
-            let private = if server { None } else { cloud_paste() };
+            let private = if server {
+                None
+            } else {
+                cloud_paste().or_else(|| {
+                    if rf_core::hyperdrive::is_cloud(&dest_for_clip) || crate::archive_view::split(&dest_for_clip).is_some() {
+                        None
+                    } else {
+                        archive_paste()
+                    }
+                })
+            };
             let _ = tx.send(private.or_else(|| rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten()));
         });
         if rf_core::hyperdrive::is_cloud(&dir) {

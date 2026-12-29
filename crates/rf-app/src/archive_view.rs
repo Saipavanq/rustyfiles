@@ -1037,7 +1037,7 @@ pub type AskPassword<'a> = &'a dyn Fn(&Path, bool, &dyn Fn() -> bool) -> Asked;
 /// WHY (issue 6365): with passwords not remembered the one typed to look into the archive is gone once its list is read, and opening
 /// or copying anything out of it ended with "This archive is password protected".
 pub fn extract_items_asking(paths: &[PathBuf], ask: AskPassword, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
-    extract_items_with(paths, None, Some(ask), cancelled, progress)
+    extract_items_with(paths, None, Some(ask), None, cancelled, progress).map(Staged::into_paths)
 }
 
 /// [`options`] for extracting `archive`, asking for its password when it needs one that is not known. `None` when the question was
@@ -1110,20 +1110,60 @@ pub fn password_asker(cx: &mut gpui::App) -> impl Fn(&Path, bool, &dyn Fn() -> b
 /// whose stream is far bigger than its header says is stopped there (a private security report: such a copy could fill TEMP).
 const AUTO_COPY_MAX: u64 = PREVIEW_EXTRACT_RESTED_MAX + (64 << 20);
 
+/// Extracted items together with temporary staging folders that should be removed once the items are moved away or dropped.
+pub(crate) struct Staged {
+    pub(crate) paths: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Staged {
+    pub(crate) fn is_staged(&self, path: &Path) -> bool {
+        self.dirs.iter().any(|d| path.starts_with(d))
+    }
+
+    fn into_paths(mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.paths)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        for dir in &self.dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Like [`extract_items_asking`], but stages extracted files inside `dest` (so the free-space check and writes use the
+/// destination's drive instead of `%TEMP%`, issue 6749). The returned [`Staged`] removes its staging folders when dropped.
+pub(crate) fn extract_items_into(
+    paths: &[PathBuf],
+    dest: &Path,
+    ask: AskPassword,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(rf_archive::Progress),
+) -> anyhow::Result<Staged> {
+    extract_items_with(paths, None, Some(ask), Some(dest), cancelled, progress)
+}
+
 /// [`extract_items`] with a limit on the bytes written (see `rf_archive::Options::max_bytes`).
 pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
-    extract_items_with(paths, max_bytes, None, cancelled, progress)
+    extract_items_with(paths, max_bytes, None, None, cancelled, progress).map(Staged::into_paths)
 }
 
 fn extract_items_with(
     paths: &[PathBuf],
     max_bytes: Option<u64>,
     ask: Option<AskPassword>,
+    stage_root: Option<&Path>,
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(rf_archive::Progress),
-) -> anyhow::Result<Vec<PathBuf>> {
-    clean_temp();
+) -> anyhow::Result<Staged> {
+    if stage_root.is_none() {
+        clean_temp();
+    }
     let mut out: Vec<PathBuf> = paths.to_vec();
+    let mut staged_dirs = Vec::new();
     // A.zip can hold both a.txt and A.txt (#5103). Give each spelling a separate temp folder
     // on Windows, otherwise the two returned paths can both read the first file's contents.
     let mut counts = HashMap::new();
@@ -1160,14 +1200,22 @@ fn extract_items_with(
         let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
+        let dir = match stage_root {
+            Some(root) => root.join(format!(".rustyfiles-arsiv-{stamp:x}{n}")),
+            None => temp_root().join(format!("{stem}-{stamp:x}{n}")),
+        };
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
         opts.only_case_sensitive = true;
         opts.max_bytes = max_bytes;
         while let Err(e) = rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
             let _ = std::fs::remove_dir_all(&dir);
-            let (Some(wrong), Some(ask)) = (password_problem(&e), ask) else { return Err(e) };
+            let (Some(wrong), Some(ask)) = (password_problem(&e), ask) else {
+                for d in &staged_dirs {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                return Err(e);
+            };
             match ask(&archive, wrong, cancelled) {
                 Asked::Password(pw) => {
                     // (a password that is not to be remembered is in this operation's options only)
@@ -1176,20 +1224,37 @@ fn extract_items_with(
                     }
                     opts.password = Some(pw);
                 }
-                Asked::Closed => return Err(rf_archive::Cancelled.into()),
-                Asked::NoWindow => return Err(e),
+                Asked::Closed => {
+                    for d in &staged_dirs {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
+                    return Err(rf_archive::Cancelled.into());
+                }
+                Asked::NoWindow => {
+                    for d in &staged_dirs {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
+                    return Err(e);
+                }
             }
         }
         for (i, inner) in idx.into_iter().zip(inners) {
             let Some(p) = taken_out(&dir, &inner).filter(|p| p.exists()) else {
                 let _ = std::fs::remove_dir_all(&dir);
+                for d in &staged_dirs {
+                    let _ = std::fs::remove_dir_all(d);
+                }
                 anyhow::bail!("{}: {}", t!("Arşivde bulunamadı"), inner.display());
             };
             out[i] = p;
         }
-        note_as_made(&dir);
+        if stage_root.is_some() {
+            staged_dirs.push(dir);
+        } else {
+            note_as_made(&dir);
+        }
     }
-    Ok(out)
+    Ok(Staged { paths: out, dirs: staged_dirs })
 }
 
 /// The most room extraction folders may keep between extractions (issue 2352). Age alone let repeated opens fill a small drive
@@ -1549,12 +1614,12 @@ pub(crate) fn copy_pending() -> bool {
 /// WHY not the clipboard alone: it is empty until the files are out, and nothing draws the toolbar again when they are, so its
 /// Paste button stayed dim after a copy out of an archive (issue 7159).
 pub(crate) fn can_paste() -> bool {
-    PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 || rf_win::clipboard::can_paste()
+    PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 || crate::ops::archive_clipboard() || rf_win::clipboard::can_paste()
 }
 
 /// [`can_paste`] for a place that takes files only (a cloud folder): text or a picture on the clipboard does not count.
 pub(crate) fn can_paste_files() -> bool {
-    PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 || rf_win::clipboard::has_files()
+    PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 || crate::ops::archive_clipboard() || rf_win::clipboard::has_files()
 }
 
 /// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
@@ -1590,6 +1655,14 @@ pub fn copy_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
         let real = match extract_items_asking(&paths, &ask, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
+            // Not enough room on TEMP's drive (issue 6749): keep the archive members so pasting in rustyfiles
+            // extracts straight onto the destination's drive instead of failing at Ctrl+C.
+            Err(e) if e.downcast_ref::<rf_archive::NotEnoughSpace>().is_some() => {
+                if rf_win::clipboard::sequence() == seq.get() {
+                    crate::ops::set_archive_clip(seq.get(), paths);
+                }
+                return Ok(true);
+            }
             Err(e) => return Err(e),
         };
         if rf_win::clipboard::sequence() != seq.get() {
@@ -1719,6 +1792,43 @@ mod tests {
         let pending = super::Pending::begin();
         assert!(super::can_paste() && super::can_paste_files());
         drop(pending);
+    }
+
+    /// Issue 6749: archive extraction for a known destination stages inside that destination and cleans up on drop.
+    #[test]
+    fn extract_items_into_stages_under_dest_and_cleans_up_on_drop() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("rf-6749-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let plain = dir.join("plain.txt");
+        std::fs::write(&plain, b"disk").unwrap();
+        let zip = dir.join("test.zip");
+        let mut w = rf_archive::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+        w.start_file("a.txt", rf_archive::SimpleFileOptions::default()).unwrap();
+        w.write_all(b"hello").unwrap();
+        w.finish().unwrap();
+
+        let staged_dir = {
+            let staged = super::extract_items_into(
+                &[zip.join("a.txt"), plain.clone()],
+                &dest,
+                &|_, _, _| super::Asked::NoWindow,
+                &|| false,
+                &mut |_| {},
+            ).unwrap();
+            assert_eq!(staged.paths.len(), 2);
+            assert!(staged.paths[0].starts_with(&dest), "staged under dest: {}", staged.paths[0].display());
+            assert!(staged.is_staged(&staged.paths[0]));
+            assert!(!staged.is_staged(&staged.paths[1]), "plain disk file is not staged");
+            assert_eq!(staged.paths[1], plain);
+            assert_eq!(std::fs::read(&staged.paths[0]).unwrap(), b"hello");
+            staged.dirs[0].clone()
+        };
+        assert!(!staged_dir.exists(), "staging folder removed on drop");
+        assert!(plain.exists(), "plain disk file left untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
