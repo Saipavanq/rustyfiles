@@ -1,8 +1,9 @@
 //! Native Explorer context menu (IContextMenu), shown from the shell STA thread.
 
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, ERROR_NOT_FOUND, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, WPARAM, ERROR_NOT_FOUND};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{IDataObject, CoTaskMemFree, IPersist, IPersist_Impl, IServiceProvider, IServiceProvider_Impl};
 use windows::Win32::UI::Shell::{CM_COLUMNINFO, CM_ENUM_FLAGS, FVM_DETAILS, IColumnManager, IColumnManager_Impl, IPersistIDList, IPersistIDList_Impl, SHGetIDListFromObject};
@@ -16,7 +17,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetForegroundWindow, GetWindowThreadProcessId, HMENU, InsertMenuW, IsWindowVisible,
-    MF_BYPOSITION, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SW_SHOWNORMAL, SendNotifyMessageW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    MF_BYPOSITION, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SPI_GETWORKAREA, SW_SHOWNORMAL, SendNotifyMessageW, SetForegroundWindow, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NCACTIVATE, WM_NULL,
 };
 use windows::core::{BOOL, GUID, IUnknownImpl, Interface, PCSTR, PCWSTR, PSTR, implement};
@@ -1589,8 +1590,22 @@ fn forget_buttons() {
 /// Shows `hmenu` and waits for the choice. `owner`, the thread's hidden window, has to be in front for that. The app's window that was
 /// in front looks active under the menu and is in front again after it (issue 3609: its Mica or Acrylic went flat under the menu and
 /// stayed flat after it, and the keyboard stayed with the hidden window until the next click).
-unsafe fn track(owner: HWND, hmenu: HMENU, (x, y): (i32, i32)) -> BOOL {
+///
+/// NOTE (issue 8445): the `(x, y)` point the app hands over can land off the screen (top-left corner of a multi-monitor setup, a
+/// laptop with dedicated and integrated graphics). `TrackPopupMenuEx` places the menu's top-left at that point, so clamp it to the
+/// work area first: the menu never appears off-screen, and only the top-left corner moves — the menu itself is unchanged.
+unsafe fn track(owner: HWND, hmenu: HMENU, mut point: (i32, i32)) -> BOOL {
     unsafe {
+        // Clamp to the screen work area so the menu never opens off-screen.
+        let mut rc = [0i32; 4];
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(rc.as_mut_ptr() as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default()).is_ok() {
+            let left = rc[0];
+            let top = rc[1];
+            let right = rc[2];
+            let bottom = rc[3];
+            point.0 = point.0.clamp(left, right.saturating_sub(1));
+            point.1 = point.1.clamp(top, bottom.saturating_sub(1));
+        }
         let front = GetForegroundWindow();
         let mut process = 0;
         GetWindowThreadProcessId(front, Some(&mut process));
@@ -1602,7 +1617,7 @@ unsafe fn track(owner: HWND, hmenu: HMENU, (x, y): (i32, i32)) -> BOOL {
         let _ = SetForegroundWindow(owner);
         crate::menu_theme::apply();
         forget_buttons();
-        let cmd = TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, owner, None);
+        let cmd = TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, point.0, point.1, owner, None);
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         if let Some(tell) = tell {
             tell(false);

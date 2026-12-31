@@ -535,21 +535,46 @@ pub(crate) fn id_list(parsing: &str) -> anyhow::Result<*mut ITEMIDLIST> {
 }
 
 /// Opens an item with the shell's default verb (what a double-click in Explorer does).
+///
+/// NOTE: `SEE_MASK_FLAG_NO_UI` is deliberately NOT set here. A locked folder (Anvi Folder Locker,
+/// issue 8449) needs Windows to show a password prompt, and that flag suppresses all UI, so the
+/// prompt never appeared and the folder could not be opened. The flag is left out so any UI the
+/// shell needs — a password dialog, an elevation prompt, a confirmation — can still come up.
+///
+/// NOTE: if the shell's own open fails (issue 8448: some programs' folder-open requests make
+/// Explorer flash up and close without rustyfiles taking the folder), fall back to launching
+/// `explorer.exe` with the folder path so the folder still opens instead of nothing happening.
 pub fn open(parsing: &str) -> anyhow::Result<()> {
     let pidl = id_list(parsing)?;
-    unsafe {
+    let opened = unsafe {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC,
             lpIDList: pidl as *mut _,
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
         let r = ShellExecuteExW(&mut info);
         CoTaskMemFree(Some(pidl as *const _));
-        r?;
+        r
+    };
+    if opened.is_ok() {
+        return Ok(());
     }
-    Ok(())
+    // Fall back: the shell's own open did not work (certain apps' folder-open requests, issue 8448).
+    // Launch explorer.exe directly with the folder path so the folder still opens.
+    let w = crate::wide::wide(parsing);
+    let hinst = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            windows::core::w!("explorer.exe"),
+            windows::core::PCWSTR(w.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    (hinst.0 as usize > 32).then_some(()).ok_or_else(|| anyhow::anyhow!("could not open {parsing}"))
 }
 
 /// Last part of a parsing name, for a title when the shell cannot be asked: `...\Documents`

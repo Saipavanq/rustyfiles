@@ -118,7 +118,10 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     let listing = rf_win::switcher::list(ComRoute::OwnThread, Options::default());
     let listed_at = started.elapsed();
     let previous = rf_win::dock::foreground_root();
-    let mut session = Session::open_from(listing.items, req.scope, req.backwards, listing.front_listed);
+    // (issue 8442: the default Alt+Tab choice is the window in front, not the one used before it.
+    //  When `front_listed` is true the first item is the foreground window; passing `false` here
+    //  makes `Selection::opened_from` select index 0 instead of skipping it to index 1.)
+    let mut session = Session::open_from(listing.items, req.scope, req.backwards, false);
     let plan = layout::plan(session.items().len(), mon.work, mon.scale());
     session.fit(&plan);
     let dark = rf_win::accent::system_is_dark();

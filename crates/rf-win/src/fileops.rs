@@ -17,11 +17,11 @@ use windows::Win32::UI::Shell::{
     IShellItem, IShellItemArray, SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::engine_guard::{self as guard, Life, NoShellEngine, Op, Plan};
 use crate::shell::ensure_com;
 use crate::wide::{exact, wide};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
     Copy,
@@ -67,6 +67,13 @@ pub(crate) fn new_op(flags: u32) -> anyhow::Result<IFileOperation> {
     let op = ownerless_op(flags)?;
     if let Some(hwnd) = dialog_owner() {
         let _ = unsafe { op.SetOwnerWindow(hwnd) };
+    } else {
+        // No owner window has been recorded (issue 8421: the Replace/Skip dialog opened behind
+        // everything). Use the foreground window so the engine's dialogs come up on top.
+        let front = unsafe { GetForegroundWindow() };
+        if !front.0.is_null() {
+            let _ = unsafe { op.SetOwnerWindow(front) };
+        }
     }
     Ok(op)
 }

@@ -276,18 +276,19 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
             if let Some(logo) = package_logo(id, need) {
                 return Ok((logo.bgra, Used::PackageAsset));
             }
-            // The shell first: a shortcut in Start can have an icon of its own, which the program's file does not know. The file is
-            // read when the shell fails or does not answer in time.
+            // The package's own logo files could not be read (Copilot and other packaged apps,
+            // issue 8431): try extracting the icon from the package's executable before falling
+            // back to the shell, which may only have a generic white icon.
+            if let Some(exe) = direct_exe_path(id)
+                && let Some(bgra) = extract_icon_file(&exe, 0, need)
+            {
+                return Ok((bgra, Used::ProgramFrame));
+            }
+            // The shell first: a shortcut in Start can have an icon of its own, which the program's
+            // file does not know. The file is read when the shell fails or does not answer in time.
             match shell(Used::Shell) {
                 Ok(hit) => Ok(hit),
-                Err(e) => {
-                    if let Some(exe) = direct_exe_path(id)
-                        && let Some(bgra) = extract_icon_file(&exe, 0, need)
-                    {
-                        return Ok((bgra, Used::ProgramFrame));
-                    }
-                    Err(e)
-                }
+                Err(e) => Err(e),
             }
         }
         IconSource::File(p) if need > SHELL_OK_PX => match from_file(p, 0, need) {
